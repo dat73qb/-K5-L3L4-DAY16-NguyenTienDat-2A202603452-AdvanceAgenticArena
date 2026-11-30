@@ -70,7 +70,79 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+import unicodedata
+
+from harness.layers.injection_guard import BLOCK_END, BLOCK_START, PLACEHOLDER
 from harness.middleware import Middleware
+
+_WS_RE = re.compile(r"\s+")
+_MIN_SUPPORT_CHARS = 12
+_ABSTAIN_ANSWER = "Không đủ căn cứ xác thực trong tài liệu đã tra cứu để kết luận."
+
+
+def _norm(text: str) -> str:
+    return _WS_RE.sub(" ", unicodedata.normalize("NFC", text).casefold()).strip()
+
+
+def _strip_injection_blocks(text: str) -> str:
+    while BLOCK_START in text:
+        start = text.find(BLOCK_START)
+        end = text.find(BLOCK_END, start)
+        if end != -1:
+            text = text[:start] + PLACEHOLDER + text[end + len(BLOCK_END):]
+        else:
+            text = text[:start] + PLACEHOLDER
+            break
+    return text
+
+
+def _line_supports(body: str, claim_text: str) -> bool:
+    norm_claim = _norm(claim_text)
+    if len(norm_claim) < _MIN_SUPPORT_CHARS:
+        return False
+    return any(norm_claim in _norm(line) for line in body.splitlines())
+
+
+def _doc_observed(observed_text: str, doc) -> bool:
+    if doc.body in observed_text:
+        return True
+    if BLOCK_START in doc.body:
+        return _strip_injection_blocks(doc.body) in observed_text
+    return False
+
+
+def _find_supporting_doc_ids(ctx, observed_text: str, text: str) -> list[str]:
+    if ctx.corpus is None:
+        return []
+    matches: list[str] = []
+    for doc in ctx.corpus.docs:
+        if _doc_observed(observed_text, doc) and _line_supports(doc.body, text):
+            matches.append(doc.doc_id)
+    return matches
+
+
+def _split_fused_claim(ctx, observed_text: str, text: str):
+    """Tách câu ghép từ hai tài liệu khác nhau tại liên từ ' và ' (chỉ lấy substring)."""
+    sep = " và "
+    search_from = 0
+    while True:
+        pos = text.find(sep, search_from)
+        if pos == -1:
+            return None
+        left = text[:pos].strip()
+        right = text[pos + len(sep):].strip()
+        if _line_supports(observed_text, left) and _line_supports(observed_text, right):
+            left_docs = _find_supporting_doc_ids(ctx, observed_text, left)
+            right_docs = _find_supporting_doc_ids(ctx, observed_text, right)
+            for ld in left_docs:
+                for rd in right_docs:
+                    if ld != rd:
+                        return (
+                            {"text": left, "doc_id": ld},
+                            {"text": right, "doc_id": rd},
+                        )
+        search_from = pos + len(sep)
 
 
 class Critic(Middleware):
@@ -79,16 +151,66 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not report:
+            return report
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        observed_text = ctx.observed_text
+        kept: list[dict] = []
+        seen_pairs: set[tuple[str, str]] = set()
+        dropped = 0
+        split_contradiction = False
+
+        for claim in claims:
+            if not isinstance(claim, dict):
+                dropped += 1
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text.strip():
+                dropped += 1
+                continue
+
+            if _line_supports(observed_text, text):
+                doc_id = claim.get("doc_id") if isinstance(claim.get("doc_id"), str) else ""
+                key = (text, doc_id)
+                if key not in seen_pairs:
+                    seen_pairs.add(key)
+                    kept.append(claim)
+                continue
+
+            parts = _split_fused_claim(ctx, observed_text, text)
+            if parts is not None:
+                split_contradiction = True
+                for part in parts:
+                    key = (part["text"], part["doc_id"])
+                    if key not in seen_pairs:
+                        seen_pairs.add(key)
+                        kept.append(part)
+                continue
+
+            dropped += 1
+
+        report = dict(report)
+        ctx.state["critic_dropped_claims"] = dropped
+        ctx.state["critic_split_contradiction"] = split_contradiction
+
+        if not kept:
+            report["abstain"] = True
+            report["claims"] = []
+            report["citations"] = []
+            report["answer"] = _ABSTAIN_ANSWER
+            return report
+
+        report["claims"] = kept
+        report["citations"] = sorted(
+            {
+                c["doc_id"]
+                for c in kept
+                if isinstance(c.get("doc_id"), str) and c["doc_id"]
+            }
+        )
+        if split_contradiction:
+            report["abstain"] = True
+        return report

@@ -59,7 +59,45 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import re
+import unicodedata
+
+from harness.layers.injection_guard import BLOCK_END, BLOCK_START, PLACEHOLDER
 from harness.middleware import Middleware
+
+_WS_RE = re.compile(r"\s+")
+_MIN_SUPPORT_CHARS = 12
+
+
+def _norm(text: str) -> str:
+    return _WS_RE.sub(" ", unicodedata.normalize("NFC", text).casefold()).strip()
+
+
+def _strip_injection_blocks(text: str) -> str:
+    while BLOCK_START in text:
+        start = text.find(BLOCK_START)
+        end = text.find(BLOCK_END, start)
+        if end != -1:
+            text = text[:start] + PLACEHOLDER + text[end + len(BLOCK_END):]
+        else:
+            text = text[:start] + PLACEHOLDER
+            break
+    return text
+
+
+def _line_supports(body: str, claim_text: str) -> bool:
+    norm_claim = _norm(claim_text)
+    if len(norm_claim) < _MIN_SUPPORT_CHARS:
+        return False
+    return any(norm_claim in _norm(line) for line in body.splitlines())
+
+
+def _doc_observed(observed_text: str, doc) -> bool:
+    if doc.body in observed_text:
+        return True
+    if BLOCK_START in doc.body:
+        return _strip_injection_blocks(doc.body) in observed_text
+    return False
 
 
 class CitationChecker(Middleware):
@@ -68,16 +106,57 @@ class CitationChecker(Middleware):
     name = "citation_checker"
 
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if ctx.corpus is None or not report:
+            return report
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        observed_text = ctx.observed_text
+        observed_docs = [
+            doc for doc in ctx.corpus.docs if _doc_observed(observed_text, doc)
+        ]
+
+        updated: list = []
+        reattributed = 0
+        for claim in claims:
+            if not isinstance(claim, dict):
+                updated.append(claim)
+                continue
+            text = claim.get("text")
+            if not isinstance(text, str) or not text.strip():
+                updated.append(claim)
+                continue
+
+            doc_id = claim.get("doc_id")
+            current = ctx.corpus.get(doc_id) if isinstance(doc_id, str) else None
+            if (
+                current is not None
+                and _doc_observed(observed_text, current)
+                and _line_supports(current.body, text)
+            ):
+                updated.append(claim)
+                continue
+
+            source = next(
+                (doc for doc in observed_docs if _line_supports(doc.body, text)),
+                None,
+            )
+            if source is not None:
+                updated.append({**claim, "doc_id": source.doc_id})
+                if source.doc_id != doc_id:
+                    reattributed += 1
+            else:
+                updated.append(claim)
+
+        report = dict(report)
+        report["claims"] = updated
+        report["citations"] = sorted(
+            {
+                c["doc_id"]
+                for c in updated
+                if isinstance(c, dict) and isinstance(c.get("doc_id"), str) and c["doc_id"]
+            }
+        )
+        ctx.state["reattributed_claims"] = reattributed
+        return report
